@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <link rel="manifest" href="manifest.webmanifest">
+  <title>RP Voice Logger</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      margin: 0;
+      padding: 20px;
+      background: #f4f4f4;
+    }
+    h1 {
+      text-align: center;
+    }
+    button {
+      padding: 10px 20px;
+      margin: 5px;
+      font-size: 1rem;
+    }
+    input {
+      padding: 5px;
+      margin: 5px;
+      width: calc(100% - 20px);
+      box-sizing: border-box;
+    }
+    #recordingsList {
+      list-style: none;
+      padding: 0;
+    }
+    .record-item {
+      border: 1px solid #ccc;
+      padding: 10px;
+      margin: 5px 0;
+      background: #fff;
+    }
+    .record-item button {
+      margin-top: 5px;
+    }
+  </style>
+</head>
+<body>
+  <h1>RP Voice Logger</h1>
+  <div>
+    <label for="noteInput">Note:</label>
+    <input type="text" id="noteInput" placeholder="Enter notes...">
+  </div>
+  <div>
+    <button id="startBtn">Start Recording</button>
+    <button id="stopBtn" disabled>Stop Recording</button>
+    <button id="exportCsvBtn">Export CSV</button>
+  </div>
+  <ul id="recordingsList"></ul>
+
+  <script>
+  // Register the service worker for offline functionality
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', function() {
+      navigator.serviceWorker.register('sw.js').catch(function(err) {
+        console.log('ServiceWorker registration failed: ', err);
+      });
+    });
+  }
+
+  let mediaRecorder;
+  let chunks = [];
+  let db;
+
+  const startBtn = document.getElementById('startBtn');
+  const stopBtn = document.getElementById('stopBtn');
+  const exportBtn = document.getElementById('exportCsvBtn');
+  const recordingsList = document.getElementById('recordingsList');
+  const noteInput = document.getElementById('noteInput');
+
+  // Initialize IndexedDB
+  function initDB() {
+    return new Promise((resolve, reject) => {
+      const request = indexedDB.open('rp-voice-logger', 1);
+      request.onupgradeneeded = (event) => {
+        const db = event.target.result;
+        if (!db.objectStoreNames.contains('recordings')) {
+          db.createObjectStore('recordings', { keyPath: 'id' });
+        }
+      };
+      request.onsuccess = (event) => {
+        db = event.target.result;
+        resolve();
+      };
+      request.onerror = () => {
+        reject('Error opening IndexedDB');
+      };
+    });
+  }
+
+  // Save a recording into IndexedDB
+  function saveRecording(rec) {
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('recordings', 'readwrite');
+      const store = tx.objectStore('recordings');
+      store.put(rec);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject('Error saving recording');
+    });
+  }
+
+  // Load all recordings from IndexedDB and display them
+  function loadRecordings() {
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('recordings', 'readonly');
+      const store = tx.objectStore('recordings');
+      const request = store.openCursor();
+      request.onsuccess = (event) => {
+        const cursor = event.target.result;
+        if (cursor) {
+          addRecordingElement(cursor.value);
+          cursor.continue();
+        } else {
+          resolve();
+        }
+      };
+      request.onerror = () => reject('Error reading recordings');
+    });
+  }
+
+  // Add a single recording element to the list in the UI
+  function addRecordingElement({ id, note, date, blob }) {
+    const li = document.createElement('li');
+    li.className = 'record-item';
+
+    const header = document.createElement('div');
+    header.textContent = `${new Date(date).toLocaleString()} - ${note || 'No note'}`;
+
+    const audio = document.createElement('audio');
+    audio.controls = true;
+    audio.src = URL.createObjectURL(blob);
+
+    const downloadBtn = document.createElement('button');
+    downloadBtn.textContent = 'Download';
+    downloadBtn.addEventListener('click', () => {
+      const link = document.createElement('a');
+      link.href = audio.src;
+      link.download = `recording-${id}.webm`;
+      link.click();
+    });
+
+    li.appendChild(header);
+    li.appendChild(audio);
+    li.appendChild(downloadBtn);
+    recordingsList.appendChild(li);
+  }
+
+  // Export all recordings to a CSV file
+  function exportToCsv() {
+    const tx = db.transaction('recordings', 'readonly');
+    const store = tx.objectStore('recordings');
+    const request = store.getAll();
+    request.onsuccess = () => {
+      const recs = request.result;
+      let csv = 'id,date,note\n';
+      recs.forEach(r => {
+        // Escape quotes in notes
+        const escapedNote = r.note ? r.note.replace(/"/g, '""') : '';
+        csv += `${r.id},${r.date},"${escapedNote}"\n`;
+      });
+      const blob = new Blob([csv], { type: 'text/csv' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'recordings.csv';
+      a.click();
+    };
+  }
+
+  // Button event handlers
+  startBtn.addEventListener('click', async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaRecorder = new MediaRecorder(stream);
+      mediaRecorder.start();
+      chunks = [];
+      startBtn.disabled = true;
+      stopBtn.disabled = false;
+      mediaRecorder.ondataavailable = (event) => {
+        chunks.push(event.data);
+      };
+    } catch (err) {
+      alert('Could not start recording: ' + err);
+    }
+  });
+
+  stopBtn.addEventListener('click', () => {
+    if (!mediaRecorder) return;
+    mediaRecorder.stop();
+    stopBtn.disabled = true;
+    startBtn.disabled = false;
+    mediaRecorder.onstop = async () => {
+      const blob = new Blob(chunks, { type: 'audio/webm' });
+      chunks = [];
+      const note = noteInput.value.trim();
+      const date = new Date().toISOString();
+      const id = Date.now();
+      const recording = { id, note, date, blob };
+      await saveRecording(recording);
+      addRecordingElement(recording);
+      noteInput.value = '';
+    };
+  });
+
+  exportBtn.addEventListener('click', exportToCsv);
+
+  // Initialize DB and load existing recordings on page load
+  initDB().then(loadRecordings).catch(err => console.error(err));
+  </script>
+</body>
+</html>
